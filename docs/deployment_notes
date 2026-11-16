@@ -1,0 +1,121 @@
+# HomeFind Deployment Notes
+Learner Lab (Amalia's account), us-east-1. Deployed and tested Oct 14 2026. **Status: fully working and locked down. Servers 1 & 2 deployed at main @ ae50d62 (school district lookup) on Nov 16.**
+
+## Restarting after the lab ends (checklist)
+1. Canvas → Learner Lab → **Start Lab** → wait for green dot → **AWS**.
+2. EC2 → Instances: all three should be **Running** with **3/3 checks passed**. If any show *Stopped*: select them → **Instance state → Start**.
+3. Copy the **new public IPs** (they change every restart; private IPs don't). Update the table below. New app URL = `http://<Server 1 new public IP>`.
+4. Nothing to do on the servers: Apache and MySQL start automatically on boot, and all server-to-server configs use private IPs.
+5. If you're on a different network than last time (e.g., home vs campus), update the **My IP** rules (SSH on all three groups; MySQL on db-tier). For direct DB access from the new IP you'd also need a new `appuser` entry for it — the app itself is unaffected.
+6. Smoke test: open **`http://`**`<Server 1 IP>` — type `http://` yourself. The AWS console's "open address" link uses **https://**, which hangs forever because only port 80 is open. Search 90210 / 100000 / 3 / 2 → 5 homes, 0 affordable.
+7. When done: **End Lab** (stops instances, saves budget).
+
+If the page hangs: check the address bar for `https://`. From your Mac, `curl -m 5 -sI http://<Server 1 IP> | head -1` → `200 OK` means the network is fine (browser issue); a timeout means check the IP and web-tier's HTTP rule.
+If the search fails after a restart: on Server 1 `curl -sI http://localhost/api/search.php | head -1`; on each server `sudo systemctl status apache2` (Servers 1–2) / `sudo systemctl status mysql` (Server 3).
+
+## Updating servers after GitHub changes
+Servers never auto-update. Each has a clone at `~/aws-app` (the "recipe book") and the live files Apache serves in `/var/www/html` (the "dish"). `git pull` only updates the clone; files must then be copied to `/var/www/html`.
+1. On Server 1, in `~/aws-app`: `git fetch` then `git diff --stat <last deployed commit> origin/main` → see which files changed. Folder = server: `server1/` → Server 1, `server2/` → Server 2, `server3/*.sql` → Server 3 (**don't re-run schema.sql on the live DB** — ask first).
+2. Read any new scripts before running them; check `server1/script.js` still has `const SERVER2_URL = '';` (`grep -n "SERVER2_URL\|fetch(" server1/script.js`).
+3. Check `server2/includes/` holds only `*.template` files (+ mortgage.php) — a bare db.php/fred.php in the repo would overwrite the real secrets.
+4. Deploy: `bash ~/aws-app/deploy.sh server1` on Server 1, `bash ~/aws-app/deploy.sh server2` on Server 2. The script pulls main, rsyncs the tier folder into /var/www/html (no `--delete`; excludes setup.sh, templates, test.php, *.conf), restores www-data ownership and 640 on db.php/fred.php.
+5. Verify the **live** folder, not the clone (e.g., `grep -c schools.php /var/www/html/script.js`), then test in the browser.
+- Proxy config (`*.conf`) is excluded from deploy.sh — if `server1/homefind-proxy.conf` ever changes, reinstall it by hand per its comments.
+- Note: "git log HEAD..origin/main" empty = the clone is current; it says nothing about /var/www/html.
+
+## Instances (all Ubuntu 24.04 LTS, t3.micro, 10 GiB gp3, key pair vockey)
+| Server | Name | Security group | Public IP (changes on lab restart) | Private IP (stable) |
+|---|---|---|---|---|
+| 1 Web | HomeFind-Web-Server1 | web-tier | check console (changed Nov 16) ← app URL | 172.31.31.200 |
+| 2 App | HomeFind-App-Server2 | app-tier | check console (changed Nov 16) | 172.31.22.214 |
+| 3 DB | HomeFind-DB-Server3 | db-tier | check console | 172.31.23.22 |
+
+All three private IPs fall in the default VPC (172.31.0.0/16), subnet 172.31.16.0/20.
+
+## Security groups (inbound; outbound = all traffic) — final
+- **web-tier:** SSH 22 from My IP · HTTP 80 from 0.0.0.0/0 (no 443 — use http://)
+- **app-tier:** SSH 22 from My IP · HTTP 80 from web-tier SG (temporary My-IP HTTP rule removed)
+- **db-tier:** SSH 22 from My IP · MySQL 3306 from app-tier SG · MySQL 3306 from My IP (add teammates' IPs as /32)
+
+## SSH
+`ssh -i ~/Desktop/ETI300WPEMKeys/labsuser.pem ubuntu@<PUBLIC_IP>` (always use `sudo` for admin commands — the ubuntu user has no password).
+- The key file is **labsuser.pem** (with an s). The AWS "Connect" page says `vockey.pem` — that's the key *pair* name, not your file. Use Tab-completion to avoid typos.
+- "Identity file … not accessible" followed by "Permission denied (publickey)" = SSH couldn't find the key file (wrong name/path), not a server problem.
+- A normal stop/start keeps the same host key; SSH may note it's "known by other names" (the old IP) — that's expected.
+
+## Server 3 — Database
+- MySQL 8; `mysql_secure_installation` run (root = auth_socket → `sudo mysql`, no password)
+- bind-address = 0.0.0.0 (verified with `sudo ss -tlnp | grep 3306`)
+- schema.sql + sample_data.sql loaded → **55 listings**
+- DB users: `'appuser'@'172.31.22.214'` (Server 2) and `'appuser'@'104.39.26.159'` (Amalia), SELECT on housing_db.listings only. `'appuser'@'%'` dropped.
+- Password stored privately (NOT in repo/chat). Add a teammate: `CREATE USER 'appuser'@'<IP>' IDENTIFIED BY '...'; GRANT SELECT ON housing_db.listings TO 'appuser'@'<IP>';` + SG rule.
+- Nov 16: Maya's commit 8a3e9b5 removed appuser creation from schema.sql (fresh builds only) — no change needed on the live DB.
+
+## Server 2 — App
+- Apache 2 + PHP 8.3.6 (mysqli, curl)
+- `setup.sh` created db.php/fred.php from templates; DB_HOST = 172.31.23.22; FRED key set
+- api/ and includes/ in /var/www/html; owner www-data; db.php & fred.php chmod 640
+- test.php deleted at lockdown
+- Nov 16: `api/schools.php` added (school district lookup by zip). Uses curl to two free, keyless APIs (api.zippopotam.us, educationdata.urban.org); no DB access; up to 25 s timeout, so slow lookups = external API, not our network.
+
+## Server 1 — Web
+- Apache 2 (no PHP); index.html, styles.css, script.js in /var/www/html
+- **Fix for Kiro's blocker:** `script.js` → `const SERVER2_URL = '';` (relative `/api/...` URLs) — in repo; still intact after the Nov 16 merge (schools call on line 105 is relative too)
+- **Reverse proxy:** `server1/homefind-proxy.conf` in repo (install steps in its comments). Installed from the repo copy and verified (`Syntax OK`).
+  ```
+  ProxyPass        "/api/" "http://172.31.22.214/api/"
+  ProxyPassReverse "/api/" "http://172.31.22.214/api/"
+  ```
+
+## GitHub commits
+Oct 14:
+- "Fix: use relative API URLs so browser calls go through Server 1" (server1/script.js)
+- "Add Apache reverse proxy config for Server 1" (server1/homefind-proxy.conf)
+- Pulled onto Server 1: fast-forward b6183bd → 4a559d2, 2 files changed
+- Corrected SETUP.md / QUICK_START.md drafted Oct 14 (to recommit)
+
+Nov 16 (deployed 4a559d2 → ae50d62):
+- 56cb029 "Add school district lookup by zip code" → merged as ae50d62 (PR #1)
+- 8a3e9b5 (mayabranch) "Remove appuser creation and privileges from schema"
+- Files: server1/index.html, script.js, styles.css; server2/api/schools.php; server3/schema.sql; new deploy.sh; QUICK_START.md and docs/SETUP.md rewritten by teammates (check whether they include the Oct 14 corrections)
+
+## Test results (Oct 14)
+| Test | Expected | Result |
+|---|---|---|
+| DB row count | 55 | ✔ |
+| Server 2 → Server 3 connection (php -r) | success | ✔ |
+| FRED live rate | not 6.75 fallback | ✔ 7.4% |
+| Server 2 curl, 90210 / $100k / 3bd / 2ba | 5 listings, 0 affordable | ✔ |
+| Server 1 curl through proxy (same query) | same | ✔ |
+| Browser search + View as JSON (via Server 1 URL) | 5 cards ✗; JSON tab on Server 1's address | ✔ |
+| A: Mac → Server 2 public IP (after lockdown) | times out | ✔ |
+| B: Server 1 → Server 3:3306 | BLOCKED | ✔ |
+| C: Browser search after lockdown | still works | ✔ |
+| Phoenix 85001 / $75k / 1bd / 1ba | 5 homes, 1 affordable ($245k ≈ $1,700 vs $1,750 limit) | ✔ |
+| Repo proxy config installed on Server 1 | Syntax OK | ✔ |
+| Lab restart (Oct 16): app works at new IP with no config changes | ✔ | ✔ |
+| Nov 16 deploy: Server 1 live script.js references schools.php | ≥1 | ✔ (4) |
+| Nov 16 deploy: Server 2 schools.php present, db.php still 640 | ✔ | ✔ |
+
+## Defense in depth (for writeups)
+- DB: 1 security group · 2 MySQL host list · 3 strong password · 4 SELECT-only privilege
+- Only Server 1 is publicly reachable; Server 1 cannot reach the DB directly; secrets file permissions 640; test page removed.
+
+## Lessons (for writeups / Kiro evaluation)
+- Stray character in DB_HOST ("…22P") → "getaddrinfo … Name or service not known" (PHP treated it as a hostname)
+- Kiro's script.js shows "Unable to connect" for every error, hiding a 404 — vague errors slow debugging
+- Confirmed test.php's JSON.parse error by inspecting headers (`curl -sI`) rather than assuming
+- Negative tests (things that *should* fail) are as important as positive ones
+- Syntax colors in an editor aren't a correctness check — let the program read the file (`apachectl configtest`)
+- Using private IPs for server-to-server config meant the lab restart (new public IPs) needed zero changes
+- A page that loads forever (vs. an error) usually means a security group silently dropping traffic — e.g., https:// to a server with only port 80 open
+- Updating GitHub doesn't update servers: a repo clone and the live web folder are separate copies. Read a teammate's deploy script before running it with sudo, and check a merge didn't undo an earlier fix.
+
+## Progress
+- [x] Security groups · [x] Instances · [x] Server 3 · [x] Server 2 · [x] Server 1 + proxy fix · [x] End-to-end + lockdown tests
+- [x] Commit script.js fix + proxy config to GitHub
+- [x] Survived a lab restart
+- [x] Deploy school district lookup (ae50d62) to Servers 1 & 2
+- [ ] Browser-test school district lookup end to end
+- [ ] Recommit corrected SETUP.md / QUICK_START.md (teammates rewrote both on Nov 16 — compare first)
+- [ ] Two additional features (network diagram + 1 TBD; HTTPS via Let's Encrypt is a candidate)
